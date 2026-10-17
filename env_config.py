@@ -3,8 +3,10 @@ from pathlib import Path
 
 
 def load_root_env():
-    env_path = Path(__file__).resolve().parents[1] / ".env"
-    if not env_path.exists():
+    # Repo-local .env first; ../.env supports the visiobin-infra sibling layout.
+    here = Path(__file__).resolve().parent
+    env_path = next((p for p in (here / ".env", here.parent / ".env") if p.exists()), None)
+    if env_path is None:
         return
 
     for line in env_path.read_text(encoding="utf-8").splitlines():
