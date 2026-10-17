@@ -1,0 +1,36 @@
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Environment
+.env
+.env.local
+.env.production
+
+# Logs
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+/runs/
+/weights/
+/visiobin_cls_dataset/
+/archive/
+*.zip
+visiobin_cache.db
+
+# Datasets & test images (model weights *.pt / *.onnx are tracked for Raspberry Pi deployment)
+**/*.png
+**/*.jpg
+**/*.jpeg
+**/*.bmp
+**/*.gif
