@@ -3,9 +3,9 @@ from pathlib import Path
 
 
 def load_root_env():
-    # Repo-local .env first; ../.env supports the visiobin-infra sibling layout.
+    # Repo-local .env first, then the shared one from a sibling visiobin-infra clone.
     here = Path(__file__).resolve().parent
-    env_path = next((p for p in (here / ".env", here.parent / ".env") if p.exists()), None)
+    env_path = next((p for p in (here / ".env", here.parent / "visiobin-infra" / ".env") if p.exists()), None)
     if env_path is None:
         return
 
