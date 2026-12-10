@@ -12,6 +12,7 @@ import argparse
 import os
 import time
 import sys
+import threading
 import numpy as np
 import cv2
 import requests
@@ -28,7 +29,7 @@ DEFAULT_BIN_ID    = os.environ.get("VISIOBIN_BIN_ID", "VBIN-01")
 DEFAULT_THRESHOLD = float(os.environ.get("VISIOBIN_THRESHOLD", "0.75"))
 DEFAULT_COOLDOWN  = float(os.environ.get("VISIOBIN_COOLDOWN", "3.0"))
 DEFAULT_UART_PORT = os.environ.get("VISIOBIN_UART_PORT", "/dev/ttyUSB0")
-DEFAULT_UART_BAUD = int(os.environ.get("VISIOBIN_UART_BAUD", "9600"))
+DEFAULT_UART_BAUD = int(os.environ.get("VISIOBIN_UART_BAUD", "115200"))
 CAPTURE_DIR       = "captures"
 
 LABELS = {0: "Anorganik", 1: "Organik"}
@@ -53,7 +54,12 @@ def infer(session, input_name, img):
     t0 = time.time()
     outputs = session.run(None, {input_name: img})
     ms = int((time.time() - t0) * 1000)
-    probs = outputs[0][0]
+
+    # Model ONNX mengeluarkan raw logits, bukan probabilitas.
+    logits = outputs[0][0]
+    exp = np.exp(logits - np.max(logits))
+    probs = exp / exp.sum()
+
     idx = int(np.argmax(probs))
     conf = float(probs[idx])
     return LABELS[idx], conf, ms
@@ -82,11 +88,24 @@ def send_to_backend(url, bin_id, label, conf, token=None):
         return False
 
 
+def drain_serial(ser):
+    """
+    Buang telemetry ESP32 yang tidak dipakai di sini. Kalau host tidak
+    membaca, buffer USB penuh dan Serial.print di firmware bisa macet.
+    """
+    try:
+        while ser.is_open:
+            ser.readline()
+    except Exception:
+        pass
+
+
 def init_serial(port, baud):
     """Buka koneksi serial ke ESP32. Return None jika gagal (non-fatal)."""
     try:
         import serial
         ser = serial.Serial(port, baud, timeout=1)
+        threading.Thread(target=drain_serial, args=(ser,), daemon=True).start()
         print(f"🔌 Serial terhubung ke ESP32: {port} @ {baud} baud")
         return ser
     except Exception as e:
@@ -104,8 +123,9 @@ def send_servo_command(ser, label):
     if ser is None or not ser.is_open:
         return
 
-    # Sesuaikan dengan perintah yang dibaca ESP32
-    if "organik" in label.lower() and "an" not in label.lower():
+    # Bandingkan persis. Cek substring "organik" juga cocok untuk
+    # "anorganik", jadi jangan pakai "in".
+    if label.strip().lower() == "organik":
         cmd = "CLASSIFY:ORGANIK\n"
     else:
         cmd = "CLASSIFY:ANORGANIK\n"
@@ -155,8 +175,12 @@ def main():
 
     # --- Init kamera ---
     picam2 = Picamera2()
+    # Mode 640x480 bawaan hanya memakai crop 1280x960 dari sensor 3280x2464,
+    # sehingga gambar terlihat zoom. Paksa sensor membaca frame penuh lalu
+    # biarkan ISP yang mengecilkan ke ukuran stream.
     config = picam2.create_preview_configuration(
-        main={"size": (args.width, args.height), "format": "RGB888"}
+        main={"size": (args.width, args.height), "format": "RGB888"},
+        sensor={"output_size": (1640, 1232), "bit_depth": 10},
     )
     picam2.configure(config)
     picam2.start()
@@ -184,11 +208,12 @@ def main():
             if conf >= args.threshold and (now - last_send) >= args.cooldown:
                 print(f"\n🎯 Terdeteksi: {label} ({conf*100:.1f}%) | {ms}ms")
 
-                # 1. Kirim ke backend
-                send_to_backend(args.url, args.bin_id, label, conf, args.token)
-
-                # 2. Kirim perintah servo ke ESP32 via UART
+                # 1. Gerakkan servo dulu. POST backend bisa lambat atau
+                #    gagal (timeout 5 detik) dan tidak boleh menunda sortir.
                 send_servo_command(ser, label)
+
+                # 2. Kirim ke backend
+                send_to_backend(args.url, args.bin_id, label, conf, args.token)
 
                 # 3. Simpan foto jika --capture aktif
                 if args.capture:
