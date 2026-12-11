@@ -451,7 +451,16 @@ PAGE = """<!DOCTYPE html>
 </main>
 <script>
   const el = (id) => document.getElementById(id);
+  const feed = el('feed');
   let fails = 0;
+  let streamOn = false;
+  let lastReady = null;
+
+  function tampilkanPlaceholder(pesan) {
+    const p = el('placeholder');
+    p.hidden = false;
+    if (pesan) p.textContent = pesan;
+  }
 
   async function tick() {
     try {
@@ -459,6 +468,20 @@ PAGE = """<!DOCTYPE html>
       if (!res.ok) throw new Error('status');
       const d = await res.json();
       fails = 0;
+
+      // Kamera dibuka sekali saat skrip start. Kalau frame berhenti lalu
+      // muncul lagi (server dijalankan ulang), sambungkan ulang stream
+      // tanpa perlu refresh halaman.
+      if (d.ready !== lastReady) {
+        if (d.ready && !streamOn) {
+          feed.src = '/stream?t=' + Date.now();
+        } else if (!d.ready) {
+          streamOn = false;
+          feed.removeAttribute('src');
+          tampilkanPlaceholder('Menunggu frame dari kamera');
+        }
+        lastReady = d.ready;
+      }
 
       el('thr').textContent = Math.round(d.threshold * 100);
       el('mark').style.left = (d.threshold * 100) + '%';
@@ -495,8 +518,13 @@ PAGE = """<!DOCTYPE html>
     setTimeout(tick, 400);
   }
 
-  document.getElementById('feed').addEventListener('load', () => {
-    document.getElementById('placeholder').hidden = true;
+  feed.addEventListener('load', () => {
+    streamOn = true;
+    el('placeholder').hidden = true;
+  });
+  feed.addEventListener('error', () => {
+    streamOn = false;
+    tampilkanPlaceholder('Stream terputus. Menunggu kamera...');
   });
   tick();
 </script>
