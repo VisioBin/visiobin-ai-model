@@ -108,3 +108,21 @@ node.forward_telemetry(now=300.0)
 assert node.pending is None, "skipped reading must not linger as pending"
 assert len(sent) == before, "not-ready load cell reading must not be forwarded"
 print("LC_NOT_READY_SKIP_OK")
+
+# logits vs probabilities: raw logits get softmaxed, a normalized
+# probability vector passes through untouched (future Softmax export).
+p = en.logits_to_probabilities([2.0, 0.0])
+assert abs(p[0] - 0.880797) < 1e-5 and abs(p.sum() - 1.0) < 1e-9, p
+p2 = en.logits_to_probabilities([0.7, 0.3])
+assert abs(p2[0] - 0.7) < 1e-9 and abs(p2[1] - 0.3) < 1e-9, p2
+print("SOFTMAX_AWARE_OK")
+
+# output width validation catches a retrain with a different label count
+en.validate_output_width(2)
+en.validate_output_width(None)
+try:
+    en.validate_output_width(6)
+    raise AssertionError("width 6 must be rejected")
+except RuntimeError:
+    pass
+print("OUTPUT_WIDTH_OK")

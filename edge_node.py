@@ -54,6 +54,28 @@ def _safe_float(value, default=0.0):
     return result if math.isfinite(result) else default
 
 
+def logits_to_probabilities(values):
+    """Accept either raw logits (apply softmax) or an already-normalized
+    probability vector (pass through). The current ONNX artifact emits
+    logits (no Softmax node); a future re-export that adds Softmax would
+    otherwise be re-softmaxed and its confidence could never reach the
+    fire threshold."""
+    arr = np.asarray(values, dtype=np.float64).ravel()
+    if arr.size and np.all(arr >= 0) and np.all(arr <= 1) and abs(arr.sum() - 1.0) < 1e-3:
+        return arr
+    shifted = arr - arr.max()
+    exp = np.exp(shifted)
+    return exp / exp.sum()
+
+
+def validate_output_width(width):
+    """Fail fast at startup if the model's output width cannot be the
+    configured label set (a retrain with renamed folders would otherwise
+    silently invert both bins)."""
+    if width is not None and width != len(LABELS):
+        raise RuntimeError(f"model output width {width} != label count {len(LABELS)}")
+
+
 def rearm_authorized(api_key_header, client_ip):
     """POST /rearm requires the device API key, except from the Pi itself
     (the bundled test page on loopback has no safe way to learn the key)."""
@@ -274,6 +296,10 @@ class EdgeNode:
     def __init__(self):
         self.session = ort.InferenceSession(ONNX, providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
+        out_shape = self.session.get_outputs()[0].shape
+        if out_shape:
+            last = out_shape[-1]
+            validate_output_width(last if isinstance(last, int) else None)
         self.ser = None
         self.port = None
         self.buf = b""
@@ -330,10 +356,12 @@ class EdgeNode:
         img = np.expand_dims(np.transpose(img, (2, 0, 1)), 0)
         t0 = time.time()
         logits = self.session.run(None, {self.input_name: img})[0][0]
-        probs = np.exp(logits - logits.max())
-        probs /= probs.sum()
+        probs = logits_to_probabilities(logits)
         idx = int(probs.argmax())
-        return LABELS[idx], float(probs[idx]), int((time.time() - t0) * 1000)
+        label = LABELS.get(idx)
+        if label is None:
+            raise ValueError(f"model output index {idx} outside label set {sorted(LABELS)}")
+        return label, float(probs[idx]), int((time.time() - t0) * 1000)
 
     def read_serial(self):
         if not self.ser:
@@ -473,8 +501,15 @@ class EdgeNode:
         gate = TriggerGate(THRESHOLD, CONFIRM, COOLDOWN, REARM_BELOW, latch_timeout=LATCH_TIMEOUT)
         _GATE[0] = gate
         while True:
-            frame = self.cam.capture_array()
-            label, conf, ms = self.infer(frame)
+            try:
+                frame = self.cam.capture_array()
+                label, conf, ms = self.infer(frame)
+            except Exception as exc:
+                # A single camera/inference glitch must not kill the node
+                # (systemd would restart-loop the camera + serial link).
+                print(f"camera/inference glitch: {exc}; continuing", flush=True)
+                time.sleep(0.5)
+                continue
             self.read_serial()
             now = time.time()
             self._flush_post_queue(now)
