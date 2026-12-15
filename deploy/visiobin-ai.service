@@ -1,0 +1,17 @@
+[Unit]
+Description=VisioBin Edge Node (camera + ONNX + UART + MJPEG)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=visiobin
+Group=visiobin
+WorkingDirectory=%h/visiobin-ai-model
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/visiobin-ai-model/.venv/bin/python %h/visiobin-ai-model/edge_node.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
