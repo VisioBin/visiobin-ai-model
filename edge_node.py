@@ -1,4 +1,4 @@
-"""VisioBin edge node - Pi Camera + YOLOv8 ONNX + ESP32 UART + MJPEG in one process."""
+"""VisioBin edge node - Pi Camera + YOLOv8 ONNX + ESP32 UART + MJPEG + test page."""
 import glob
 import json
 import os
@@ -16,25 +16,161 @@ from env_config import load_root_env, require_env
 
 load_root_env()
 
-ONNX        = os.environ.get("VISIOBIN_ONNX", "best.onnx")
-CLASSIFY    = require_env("VISIOBIN_BACKEND")
-API_BASE    = os.environ.get("VISIOBIN_BACKEND_API_BASE", "").rstrip("/")
-API_KEY     = require_env("API_KEY")
-BIN_ID      = os.environ.get("VISIOBIN_BIN_ID", "VBIN-01")
-THRESHOLD   = float(os.environ.get("VISIOBIN_THRESHOLD", "0.75"))
-COOLDOWN    = float(os.environ.get("VISIOBIN_COOLDOWN", "3.0"))
-UART_PORT   = os.environ.get("VISIOBIN_UART_PORT", "/dev/ttyUSB0")
-UART_BAUD   = int(os.environ.get("VISIOBIN_UART_BAUD", "115200"))
-INTERVAL    = float(os.environ.get("VISIOBIN_INTERVAL", "5.0"))
-STREAM_HOST = os.environ.get("CAMERA_STREAM_HOST", "0.0.0.0")
-STREAM_PORT = int(os.environ.get("CAMERA_STREAM_PORT", "8000"))
-LABELS      = {0: "Anorganik", 1: "Organik"}
+ONNX          = os.environ.get("VISIOBIN_ONNX", "best.onnx")
+CLASSIFY      = require_env("VISIOBIN_BACKEND")
+API_BASE      = os.environ.get("VISIOBIN_BACKEND_API_BASE", "").rstrip("/")
+API_KEY       = require_env("API_KEY")
+BIN_ID        = os.environ.get("VISIOBIN_BIN_ID", "VBIN-01")
+THRESHOLD     = float(os.environ.get("VISIOBIN_THRESHOLD", "0.85"))
+COOLDOWN      = float(os.environ.get("VISIOBIN_COOLDOWN", "10.0"))
+CONFIRM       = int(os.environ.get("VISIOBIN_CONFIRM_FRAMES", "3"))
+REARM_BELOW   = THRESHOLD - 0.10
+UART_PORT     = os.environ.get("VISIOBIN_UART_PORT", "/dev/ttyUSB0")
+UART_BAUD     = int(os.environ.get("VISIOBIN_UART_BAUD", "115200"))
+INTERVAL      = float(os.environ.get("VISIOBIN_INTERVAL", "5.0"))
+STREAM_HOST   = os.environ.get("CAMERA_STREAM_HOST", "0.0.0.0")
+STREAM_PORT   = int(os.environ.get("CAMERA_STREAM_PORT", "8000"))
+LABELS        = {0: "Anorganik", 1: "Organik"}
 MAX_WEIGHT_KG = float(os.environ.get("VISIOBIN_MAX_WEIGHT_KG", "20.0"))
 BIN_HEIGHT_CM = 50.0  # ponytail: fixed; read from bin config when ToF is fitted
-FRAME_DELAY = 0.4  # ponytail: ~2 fps is plenty for a bin; drop if sorting lags
+FRAME_DELAY   = 0.4  # ponytail: ~2 fps is plenty for a bin; drop if sorting lags
 
-_state = {"jpeg": None, "label": "...", "conf": 0.0, "ms": 0}
+_state = {
+    "jpeg": None, "label": "...", "conf": 0.0, "ms": 0, "serial": False,
+    "gate": "ARMED", "streak": 0, "fired": 0, "last_fire": None,
+    "last_direction": None, "threshold": THRESHOLD, "confirm_frames": CONFIRM,
+}
 _lock = threading.Lock()
+
+
+class TriggerGate:
+    """Fire once per object: N consistent frames, then latch until scene clears."""
+
+    def __init__(self, threshold, confirm, cooldown, rearm_below, rearm_frames=5):
+        self.threshold = threshold
+        self.confirm = confirm
+        self.cooldown = cooldown
+        self.rearm_below = rearm_below
+        self.rearm_frames = rearm_frames
+        self.streak = 0
+        self.last = None
+        self.armed = True
+        self.clear = 0
+        self.last_fire = -cooldown  # first object may fire immediately
+
+    @property
+    def state(self):
+        if not self.armed:
+            return "LATCHED"
+        return "CONFIRMING" if self.streak else "ARMED"
+
+    def force_rearm(self):
+        self.armed = True
+        self.streak = 0
+        self.clear = 0
+        self.last = None
+
+    def update(self, label, conf, now):
+        if conf >= self.threshold:
+            self.streak = self.streak + 1 if label == self.last else 1
+            self.last = label
+        else:
+            self.streak = 0
+            self.last = None
+
+        if not self.armed:
+            self.clear = self.clear + 1 if conf < self.rearm_below else 0
+            if self.clear >= self.rearm_frames:
+                self.armed = True
+                self.clear = 0
+                print("gate: rearmed", flush=True)
+
+        if (self.armed and self.streak >= self.confirm
+                and now - self.last_fire >= self.cooldown):
+            self.armed = False
+            self.streak = 0
+            self.clear = 0
+            self.last_fire = now
+            return True
+        return False
+
+
+PAGE = """<!doctype html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VisioBin - Cek Kamera &amp; Servo</title>
+<style>
+body{margin:0;font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif;background:#0f1216;color:#e6edf3}
+main{max-width:1080px;margin:0 auto;padding:20px}
+h1{font-size:20px;margin:0 0 4px}
+.sub{color:#8b949e;margin-bottom:16px}
+.grid{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(280px,1fr);gap:16px}
+@media(max-width:820px){.grid{grid-template-columns:1fr}}
+.card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px}
+img{width:100%;border-radius:8px;background:#000;display:block}
+.row{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid #21262d}
+.row:last-child{border:0}
+.k{color:#8b949e}.v{font-variant-numeric:tabular-nums;font-weight:600}
+.big{font-size:28px;font-weight:700}
+.ok{color:#3fb950}.warn{color:#d29922}.bad{color:#f85149}.idle{color:#8b949e}
+.bar{height:8px;border-radius:99px;background:#21262d;overflow:hidden;margin-top:6px}
+.bar>i{display:block;height:100%;width:0;background:#3fb950;transition:width .2s}
+button{background:#238636;border:0;color:#fff;padding:9px 14px;border-radius:8px;font-weight:600;cursor:pointer}
+button:disabled{background:#30363d;color:#8b949e;cursor:default}
+.note{color:#8b949e;font-size:13px;margin-top:12px}
+</style></head><body><main>
+<h1>VisioBin - Cek Kamera &amp; Servo</h1>
+<div class="sub">Arahkan sampah ke kamera. Servo hanya bergerak sekali per objek.</div>
+<div class="grid">
+  <div class="card"><img id="cam" src="/stream" alt="kamera"></div>
+  <div class="card">
+    <div class="row"><span class="k">Status</span><span id="status" class="idle">...</span></div>
+    <div class="row"><span class="k">Prediksi</span><span class="v big" id="label">...</span></div>
+    <div class="row"><span class="k">Confidence</span><span class="v" id="conf">-</span></div>
+    <div class="bar"><i id="bar"></i></div>
+    <div class="row"><span class="k">Ambang / frame</span><span class="v" id="thr">-</span></div>
+    <div class="row"><span class="k">Streak</span><span class="v" id="streak">-</span></div>
+    <div class="row"><span class="k">Gerakan servo</span><span class="v" id="fired">0</span></div>
+    <div class="row"><span class="k">Terakhir</span><span class="v" id="last">-</span></div>
+    <div class="row"><span class="k">UART ESP32</span><span class="v" id="uart">-</span></div>
+    <div class="row"><span class="k">Inferensi</span><span class="v" id="ms">-</span></div>
+    <div class="note" id="hint"></div>
+    <div style="display:flex;gap:8px;margin-top:12px">
+      <button id="rearm" disabled>Buka kunci (rearm)</button>
+      <button id="reload" style="background:#30363d">Muat ulang</button>
+    </div>
+  </div>
+</div>
+</main><script>
+const $ = id => document.getElementById(id);
+async function tick(){
+  try{
+    const d = await (await fetch("/health",{cache:"no-store"})).json();
+    const thr = d.threshold ?? 0.85;
+    $("label").textContent = d.label ?? "...";
+    $("conf").textContent = d.conf != null ? (d.conf*100).toFixed(1)+"%" : "-";
+    $("bar").style.width = Math.min(100,(d.conf||0)*100)+"%";
+    $("bar").style.background = (d.conf||0) >= thr ? "#3fb950" : "#d29922";
+    $("thr").textContent = (thr*100).toFixed(0)+"% / "+(d.confirm_frames??3);
+    $("streak").textContent = d.streak ?? 0;
+    $("fired").textContent = d.fired ?? 0;
+    $("last").textContent = d.last_direction ? (d.last_direction+" "+d.last_fire) : "-";
+    $("uart").textContent = d.serial ? "tersambung" : "tidak ada";
+    $("uart").className = "v " + (d.serial ? "ok" : "bad");
+    $("ms").textContent = (d.ms ?? 0)+" ms";
+    const st = d.gate ?? "...";
+    $("status").textContent = st;
+    $("status").className = st==="ARMED" ? "ok" : st==="CONFIRMING" ? "warn" : "bad";
+    $("rearm").disabled = st !== "LATCHED";
+    $("hint").textContent = st==="LATCHED" ? "Servo sudah bergerak. Jauhkan objek ~2 detik atau tekan rearm."
+      : st==="CONFIRMING" ? "Objek terdeteksi, menunggu frame konsisten."
+      : "Siap mendeteksi.";
+  }catch(e){ $("status").textContent="offline"; $("status").className="bad"; }
+}
+$("rearm").onclick = async ()=>{ await fetch("/rearm",{method:"POST"}); tick(); };
+$("reload").onclick = ()=> location.reload();
+tick(); setInterval(tick, 700);
+</script></body></html>"""
 
 
 class StreamHandler(BaseHTTPRequestHandler):
@@ -46,9 +182,13 @@ class StreamHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            body = json.dumps({"ok": True, "label": _state["label"],
-                               "conf": _state["conf"]}).encode()
+            with _lock:
+                body = json.dumps({"ok": True, **{k: v for k, v in _state.items()
+                                                 if k != "jpeg"},
+                                   "jpeg": bool(_state["jpeg"])}).encode()
             self._send(200, "application/json", body)
+        elif self.path in ("/", "/index.html"):
+            self._send(200, "text/html; charset=utf-8", PAGE.encode())
         elif self.path == "/frame":
             data = self._jpeg()
             if data:
@@ -75,6 +215,17 @@ class StreamHandler(BaseHTTPRequestHandler):
         else:
             self._send(404, "text/plain", b"not found")
 
+    def do_POST(self):
+        if self.path == "/rearm":
+            if _GATE[0]:
+                _GATE[0].force_rearm()
+                with _lock:
+                    _state["gate"] = _GATE[0].state
+                    _state["streak"] = 0
+            self._send(200, "application/json", b'{"ok":true}')
+        else:
+            self._send(404, "text/plain", b"not found")
+
     def _send(self, code, ctype, body):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -84,6 +235,9 @@ class StreamHandler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+_GATE = [None]
 
 
 class EdgeNode:
@@ -123,15 +277,21 @@ class EdgeNode:
         port = self._find_port()
         if not port:
             self.ser = None
+            with _lock:
+                _state["serial"] = False
             return
         try:
             import serial
             self.ser = serial.Serial(port, UART_BAUD, timeout=0)
             self.port = port
             print(f"serial: {port} @ {UART_BAUD}", flush=True)
+            with _lock:
+                _state["serial"] = True
         except Exception as exc:
             print(f"serial unavailable ({exc}); retrying", flush=True)
             self.ser = None
+            with _lock:
+                _state["serial"] = False
 
     def infer(self, frame):
         img = cv2.resize(frame, (224, 224)).astype(np.float32) / 255.0
@@ -152,6 +312,8 @@ class EdgeNode:
             data = self.ser.read(4096)
         except Exception:
             self.ser = None
+            with _lock:
+                _state["serial"] = False
             return
         if not data:
             return
@@ -167,6 +329,8 @@ class EdgeNode:
                 continue
             if msg.get("type") == "telemetry":
                 self.pending = msg
+            elif msg.get("type") == "servo_done":
+                print(f"servo: {msg.get('direction')} done", flush=True)
 
     def forward_telemetry(self, now):
         if not (self.pending and now - self.last_telemetry >= INTERVAL and API_BASE):
@@ -208,6 +372,8 @@ class EdgeNode:
             print(f"uart: sent {cmd.strip()}", flush=True)
         except Exception:
             self.ser = None
+            with _lock:
+                _state["serial"] = False
 
     def post(self, url, payload):
         try:
@@ -228,20 +394,27 @@ class EdgeNode:
                 _state.update(jpeg=jpg.tobytes(), label=label, conf=round(conf, 3))
 
     def run(self):
-        last_classify = 0.0
+        gate = TriggerGate(THRESHOLD, CONFIRM, COOLDOWN, REARM_BELOW)
+        _GATE[0] = gate
         while True:
             frame = self.cam.capture_array()
             label, conf, ms = self.infer(frame)
             self.read_serial()
             now = time.time()
 
-            if conf >= THRESHOLD and now - last_classify >= COOLDOWN:
+            fired = gate.update(label, conf, now)
+            with _lock:
+                _state.update(gate=gate.state, streak=gate.streak, ms=ms)
+            if fired:
                 self.send_classify(label)
                 self.post(CLASSIFY, {"bin_id": BIN_ID,
                                     "predicted_class": label.lower(),
                                     "confidence": round(conf, 4),
                                     "inference_time_ms": ms})
-                last_classify = now
+                with _lock:
+                    _state.update(fired=_state["fired"] + 1,
+                                  last_fire=time.strftime("%H:%M:%S"),
+                                  last_direction=label.lower())
                 print(f"detect: {label} {conf*100:.1f}% {ms}ms", flush=True)
 
             self.forward_telemetry(now)
