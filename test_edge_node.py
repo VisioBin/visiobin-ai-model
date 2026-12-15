@@ -99,3 +99,12 @@ assert en.rearm_authorized("", "192.168.1.99") is False
 assert en.rearm_authorized(en.API_KEY, "192.168.1.99") is True
 assert en.rearm_authorized("wrong-key", "192.168.1.99") is False
 print("REARM_AUTH_OK")
+
+# load cell not ready: reading is skipped, never forwarded as empty-bin weights
+node.pending = dict(msg, lc1_ready=False)
+node.last_telemetry = 0.0
+before = len(sent)
+node.forward_telemetry(now=300.0)
+assert node.pending is None, "skipped reading must not linger as pending"
+assert len(sent) == before, "not-ready load cell reading must not be forwarded"
+print("LC_NOT_READY_SKIP_OK")
