@@ -1,3 +1,7 @@
 onnxruntime
 requests
 pyserial
+numpy
+# cv2 (opencv) and picamera2 come from Raspberry Pi OS apt packages
+# (python3-opencv, python3-picamera2) via --system-site-packages;
+# see deploy/README.md. Do not pip-install them on the Pi.
