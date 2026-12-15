@@ -25,7 +25,7 @@ node = en.EdgeNode.__new__(en.EdgeNode)
 node.pending = msg
 node.last_telemetry = 0.0
 sent = []
-node.post = lambda url, payload: sent.append((url, payload))
+node.post = lambda url, payload: sent.append((url, payload)) or True
 node.wifi_rssi = staticmethod(lambda: -51)
 node.forward_telemetry(now=100.0)
 
@@ -45,3 +45,57 @@ node.pending = dict(msg)
 node.forward_telemetry(now=101.0)
 assert len(sent) == 1, "interval gate failed"
 print("INTERVAL_GATE_OK")
+
+# post(): HTTP status decides success; transport errors are failures, not swallowed OKs
+class _Resp:
+    def __init__(self, status_code): self.status_code = status_code
+
+real_post = en.requests.post
+en.requests.post = lambda *a, **k: _Resp(201)
+node2 = en.EdgeNode.__new__(en.EdgeNode)
+assert en.EdgeNode.post(node2, "http://x", {}) is True, "201 must succeed"
+en.requests.post = lambda *a, **k: _Resp(500)
+assert en.EdgeNode.post(node2, "http://x", {}) is False, "500 must fail"
+def _raise(*a, **k): raise en.requests.RequestException("down")
+en.requests.post = _raise
+assert en.EdgeNode.post(node2, "http://x", {}) is False, "transport error must fail"
+en.requests.post = real_post
+print("POST_STATUS_OK")
+
+# forward_telemetry: failed post restores pending for retry on the next interval
+node.pending = dict(msg)
+node.last_telemetry = 0.0
+node.post = lambda url, payload: False
+node.forward_telemetry(now=200.0)
+assert node.pending is not None, "failed forward must restore pending"
+node.post = lambda url, payload: True
+node.forward_telemetry(now=206.0)
+assert node.pending is None, "successful retry must clear pending"
+print("PENDING_RETRY_OK")
+
+# safe float + buffer cap helpers
+assert en._safe_float("1.5") == 1.5
+assert en._safe_float("junk") == 0.0
+assert en._safe_float(None) == 0.0
+assert en._safe_float(float("nan")) == 0.0
+assert en._safe_float(float("inf")) == 0.0
+
+class _FakeSerial:
+    def read(self, _n): return b"x" * 70000  # no newline ever
+
+node3 = en.EdgeNode.__new__(en.EdgeNode)
+node3.ser = _FakeSerial()
+node3.buf = b""
+node3.last_serial_try = 0.0
+node3.pending = None
+node3.read_serial()
+assert len(node3.buf) <= 65536, f"buffer must be capped, got {len(node3.buf)}"
+print("SERIAL_BUFFER_CAP_OK")
+
+# rearm authorization: loopback operator UI allowed, LAN callers need the API key
+assert en.rearm_authorized("", "127.0.0.1") is True
+assert en.rearm_authorized("", "::1") is True
+assert en.rearm_authorized("", "192.168.1.99") is False
+assert en.rearm_authorized(en.API_KEY, "192.168.1.99") is True
+assert en.rearm_authorized("wrong-key", "192.168.1.99") is False
+print("REARM_AUTH_OK")

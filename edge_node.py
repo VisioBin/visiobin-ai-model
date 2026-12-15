@@ -1,6 +1,7 @@
 """VisioBin edge node - Pi Camera + YOLOv8 ONNX + ESP32 UART + MJPEG + test page."""
 import glob
 import json
+import math
 import os
 import threading
 import time
@@ -25,6 +26,7 @@ THRESHOLD     = float(os.environ.get("VISIOBIN_THRESHOLD", "0.85"))
 COOLDOWN      = float(os.environ.get("VISIOBIN_COOLDOWN", "10.0"))
 CONFIRM       = int(os.environ.get("VISIOBIN_CONFIRM_FRAMES", "3"))
 REARM_BELOW   = THRESHOLD - 0.10
+LATCH_TIMEOUT = float(os.environ.get("VISIOBIN_GATE_LATCH_TIMEOUT_S", "60.0"))
 UART_PORT     = os.environ.get("VISIOBIN_UART_PORT", "/dev/ttyUSB0")
 UART_BAUD     = int(os.environ.get("VISIOBIN_UART_BAUD", "115200"))
 INTERVAL      = float(os.environ.get("VISIOBIN_INTERVAL", "5.0"))
@@ -43,15 +45,31 @@ _state = {
 _lock = threading.Lock()
 
 
+def _safe_float(value, default=0.0):
+    """float(value) that falls back to default on junk/NaN/inf instead of raising."""
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+def rearm_authorized(api_key_header, client_ip):
+    """POST /rearm requires the device API key, except from the Pi itself
+    (the bundled test page on loopback has no safe way to learn the key)."""
+    return api_key_header == API_KEY or client_ip in ("127.0.0.1", "::1")
+
+
 class TriggerGate:
     """Fire once per object: N consistent frames, then latch until scene clears."""
 
-    def __init__(self, threshold, confirm, cooldown, rearm_below, rearm_frames=5):
+    def __init__(self, threshold, confirm, cooldown, rearm_below, rearm_frames=5, latch_timeout=60.0):
         self.threshold = threshold
         self.confirm = confirm
         self.cooldown = cooldown
         self.rearm_below = rearm_below
         self.rearm_frames = rearm_frames
+        self.latch_timeout = latch_timeout
         self.streak = 0
         self.last = None
         self.armed = True
@@ -79,11 +97,20 @@ class TriggerGate:
             self.last = None
 
         if not self.armed:
-            self.clear = self.clear + 1 if conf < self.rearm_below else 0
-            if self.clear >= self.rearm_frames:
+            # A binary classifier always assigns high confidence to some
+            # class, so the low-confidence rearm alone can latch forever
+            # (e.g. confident background). The timeout bounds that: after
+            # it, the gate rearms even if the scene never goes quiet.
+            if now - self.last_fire >= self.latch_timeout:
                 self.armed = True
                 self.clear = 0
-                print("gate: rearmed", flush=True)
+                print("gate: rearmed (latch timeout)", flush=True)
+            else:
+                self.clear = self.clear + 1 if conf < self.rearm_below else 0
+                if self.clear >= self.rearm_frames:
+                    self.armed = True
+                    self.clear = 0
+                    print("gate: rearmed", flush=True)
 
         if (self.armed and self.streak >= self.confirm
                 and now - self.last_fire >= self.cooldown):
@@ -217,6 +244,9 @@ class StreamHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/rearm":
+            if not rearm_authorized(self.headers.get("X-API-Key") or "", self.client_address[0]):
+                self._send(401, "application/json", b'{"ok":false,"error":"unauthorized"}')
+                return
             if _GATE[0]:
                 _GATE[0].force_rearm()
                 with _lock:
@@ -250,6 +280,8 @@ class EdgeNode:
         self.last_serial_try = 0.0
         self.pending = None
         self.last_telemetry = 0.0
+        self._post_queue = []
+        self._next_post_retry = 0.0
         self._try_serial()
 
         self.cam = Picamera2()
@@ -318,6 +350,11 @@ class EdgeNode:
         if not data:
             return
         self.buf += data
+        if len(self.buf) > 65536:
+            # A sender that never terminates a line must not grow this forever.
+            newline = self.buf.rfind(b"\n")
+            self.buf = self.buf[newline + 1:] if newline >= 0 else b""
+            print("serial: dropped oversized partial line", flush=True)
         while b"\n" in self.buf:
             raw, self.buf = self.buf.split(b"\n", 1)
             line = raw.decode("utf-8", "replace").strip()
@@ -336,21 +373,26 @@ class EdgeNode:
         if not (self.pending and now - self.last_telemetry >= INTERVAL and API_BASE):
             return
         msg, self.pending = self.pending, None
-        w_org = max(0.0, float(msg.get("weight_org", 0.0))) / 1000.0
-        w_inorg = max(0.0, float(msg.get("weight_inorg", 0.0))) / 1000.0
+        w_org = max(0.0, _safe_float(msg.get("weight_org", 0.0))) / 1000.0
+        w_inorg = max(0.0, _safe_float(msg.get("weight_inorg", 0.0))) / 1000.0
         vol_org = min(100.0, w_org / MAX_WEIGHT_KG * 100.0)
         vol_inorg = min(100.0, w_inorg / MAX_WEIGHT_KG * 100.0)
         payload = {
             "bin_id": BIN_ID,
             "weight_organic_kg": round(w_org, 3),
             "weight_inorganic_kg": round(w_inorg, 3),
-            "gas_amonia_ppm": round(max(0.0, float(msg.get("mq137_voltage", 0.0)) * 20.0), 1),
+            "gas_amonia_ppm": round(max(0.0, _safe_float(msg.get("mq137_voltage", 0.0)) * 20.0), 1),
             "distance_organic_cm": round(BIN_HEIGHT_CM * (1.0 - vol_org / 100.0), 1),
             "distance_inorganic_cm": round(BIN_HEIGHT_CM * (1.0 - vol_inorg / 100.0), 1),
             "wifi_rssi_dbm": self.wifi_rssi(),
         }
-        self.post(f"{API_BASE}/telemetry", payload)
-        self.last_telemetry = now
+        if self.post(f"{API_BASE}/telemetry", payload):
+            self.last_telemetry = now
+        else:
+            # Keep the payload for the next interval; a fresher reading
+            # arriving meanwhile simply replaces it in read_serial.
+            self.pending = msg
+            print("telemetry: backend unreachable, will retry", flush=True)
 
     @staticmethod
     def wifi_rssi():
@@ -376,12 +418,39 @@ class EdgeNode:
                 _state["serial"] = False
 
     def post(self, url, payload):
+        """True only when the backend accepted the payload (2xx)."""
         try:
-            requests.post(url, json=payload, timeout=3,
-                          headers={"Content-Type": "application/json",
-                                   "X-API-Key": API_KEY})
-        except requests.RequestException:
-            pass
+            resp = requests.post(url, json=payload, timeout=3,
+                                 headers={"Content-Type": "application/json",
+                                          "X-API-Key": API_KEY})
+        except requests.RequestException as exc:
+            print(f"post failed {url}: {exc}", flush=True)
+            return False
+        if resp.status_code >= 400:
+            print(f"post rejected {url}: HTTP {resp.status_code}", flush=True)
+            return False
+        return True
+
+    def _queue_post(self, url, payload, is_classification=False):
+        if len(self._post_queue) >= 50:
+            dropped = self._post_queue.pop(0)
+            print(f"post queue full; dropped oldest item for {dropped[0]}", flush=True)
+        self._post_queue.append((url, payload, is_classification))
+
+    def _flush_post_queue(self, now):
+        if now < self._next_post_retry:
+            return
+        while self._post_queue:
+            url, payload, is_classification = self._post_queue[0]
+            if not self.post(url, payload):
+                self._next_post_retry = now + 5.0
+                return
+            self._post_queue.pop(0)
+            if is_classification:
+                with _lock:
+                    _state.update(fired=_state["fired"] + 1,
+                                  last_fire=time.strftime("%H:%M:%S"),
+                                  last_direction=payload.get("predicted_class"))
 
     def publish(self, frame, label, conf):
         disp = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
@@ -394,27 +463,32 @@ class EdgeNode:
                 _state.update(jpeg=jpg.tobytes(), label=label, conf=round(conf, 3))
 
     def run(self):
-        gate = TriggerGate(THRESHOLD, CONFIRM, COOLDOWN, REARM_BELOW)
+        gate = TriggerGate(THRESHOLD, CONFIRM, COOLDOWN, REARM_BELOW, latch_timeout=LATCH_TIMEOUT)
         _GATE[0] = gate
         while True:
             frame = self.cam.capture_array()
             label, conf, ms = self.infer(frame)
             self.read_serial()
             now = time.time()
+            self._flush_post_queue(now)
 
             fired = gate.update(label, conf, now)
             with _lock:
                 _state.update(gate=gate.state, streak=gate.streak, ms=ms)
             if fired:
                 self.send_classify(label)
-                self.post(CLASSIFY, {"bin_id": BIN_ID,
-                                    "predicted_class": label.lower(),
-                                    "confidence": round(conf, 4),
-                                    "inference_time_ms": ms})
-                with _lock:
-                    _state.update(fired=_state["fired"] + 1,
-                                  last_fire=time.strftime("%H:%M:%S"),
-                                  last_direction=label.lower())
+                payload = {"bin_id": BIN_ID,
+                           "predicted_class": label.lower(),
+                           "confidence": round(conf, 4),
+                           "inference_time_ms": ms}
+                if self.post(CLASSIFY, payload):
+                    with _lock:
+                        _state.update(fired=_state["fired"] + 1,
+                                      last_fire=time.strftime("%H:%M:%S"),
+                                      last_direction=label.lower())
+                else:
+                    self._queue_post(CLASSIFY, payload, is_classification=True)
+                    print("classification queued for retry (backend unreachable)", flush=True)
                 print(f"detect: {label} {conf*100:.1f}% {ms}ms", flush=True)
 
             self.forward_telemetry(now)

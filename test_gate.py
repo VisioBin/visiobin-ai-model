@@ -47,4 +47,13 @@ assert not g3.update("Anorganik", 0.90, 2.4)
 assert not g3.update("Anorganik", 0.90, 2.5)
 assert g3.update("Anorganik", 0.90, 2.6)
 print("LABEL_RESET_OK")
+# latch timeout: a confidently-classified background must not latch forever
+g4 = TriggerGate(T, confirm=3, cooldown=10, rearm_below=0.75, latch_timeout=30.0)
+assert not g4.update("Organik", 0.90, 0.0)
+assert not g4.update("Organik", 0.91, 1.0)
+assert g4.update("Organik", 0.92, 2.0)
+for t in range(3, 32):
+    assert not g4.update("Anorganik", 0.95, float(t)), f"must not refire before latch timeout (t={t})"
+assert g4.update("Anorganik", 0.95, 32.0), "latch timeout must rearm and allow refire"
+print("LATCH_TIMEOUT_OK")
 print("ALL_GATE_TESTS_PASS")
