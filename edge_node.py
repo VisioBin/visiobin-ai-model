@@ -373,6 +373,13 @@ class EdgeNode:
         if not (self.pending and now - self.last_telemetry >= INTERVAL and API_BASE):
             return
         msg, self.pending = self.pending, None
+        if msg.get("lc1_ready") is False or msg.get("lc2_ready") is False:
+            # A load cell that timed out reports weight as missing/0 here,
+            # which downstream reads as "bin empty" and clears full alerts.
+            # Skip this reading entirely; the next one arrives in ~2s.
+            print("telemetry: load cell belum siap, reading dilewati", flush=True)
+            self.last_telemetry = now
+            return
         w_org = max(0.0, _safe_float(msg.get("weight_org", 0.0))) / 1000.0
         w_inorg = max(0.0, _safe_float(msg.get("weight_inorg", 0.0))) / 1000.0
         vol_org = min(100.0, w_org / MAX_WEIGHT_KG * 100.0)
