@@ -36,9 +36,13 @@ LABELS        = {0: "Anorganik", 1: "Organik"}
 MAX_WEIGHT_KG = float(os.environ.get("VISIOBIN_MAX_WEIGHT_KG", "20.0"))
 BIN_HEIGHT_CM = 50.0  # ponytail: fixed; read from bin config when ToF is fitted
 FRAME_DELAY   = 0.4  # ponytail: ~2 fps is plenty for a bin; drop if sorting lags
+EMPTY_STD     = float(os.environ.get("VISIOBIN_EMPTY_STD", "20"))
+# A near-uniform frame (empty white bin, lens covered, darkness) is not a
+# class the model knows: a binary classifier then forces a confident
+# Anorganik/Organik. Measured: empty background std ~11, any object >= 37.
 
 _state = {
-    "jpeg": None, "label": "...", "conf": 0.0, "ms": 0, "serial": False,
+    "jpeg": None, "raw": None, "label": "...", "conf": 0.0, "ms": 0, "serial": False,
     "gate": "ARMED", "streak": 0, "fired": 0, "last_fire": None,
     "last_direction": None, "threshold": THRESHOLD, "confirm_frames": CONFIRM,
 }
@@ -136,7 +140,9 @@ class TriggerGate:
 
         if (self.armed and self.streak >= self.confirm
                 and now - self.last_fire >= self.cooldown):
-            self.armed = False
+            # VISIOBIN_LATCH=0: fire again after the cooldown without waiting
+            # for the scene to empty (next person need not wait).
+            self.armed = os.environ.get("VISIOBIN_LATCH", "1") == "0"
             self.streak = 0
             self.clear = 0
             self.last_fire = now
@@ -177,6 +183,7 @@ button:disabled{background:#30363d;color:#8b949e;cursor:default}
     <div class="row"><span class="k">Prediksi</span><span class="v big" id="label">...</span></div>
     <div class="row"><span class="k">Confidence</span><span class="v" id="conf">-</span></div>
     <div class="bar"><i id="bar"></i></div>
+    <div class="row"><span class="k">Ambang</span><span class="v" id="verdict">-</span></div>
     <div class="row"><span class="k">Ambang / frame</span><span class="v" id="thr">-</span></div>
     <div class="row"><span class="k">Streak</span><span class="v" id="streak">-</span></div>
     <div class="row"><span class="k">Gerakan servo</span><span class="v" id="fired">0</span></div>
@@ -197,7 +204,12 @@ async function tick(){
     const d = await (await fetch("/health",{cache:"no-store"})).json();
     const thr = d.threshold ?? 0.85;
     $("label").textContent = d.label ?? "...";
+    $("label").style.color = d.label === "Organik" ? "#3fb950"
+      : d.label === "Anorganik" ? "#58a6ff" : "";
     $("conf").textContent = d.conf != null ? (d.conf*100).toFixed(1)+"%" : "-";
+    const okThr = (d.conf||0) >= thr;
+    $("verdict").textContent = okThr ? "lolos" : "belum";
+    $("verdict").className = "v " + (okThr ? "ok" : "warn");
     $("bar").style.width = Math.min(100,(d.conf||0)*100)+"%";
     $("bar").style.background = (d.conf||0) >= thr ? "#3fb950" : "#d29922";
     $("thr").textContent = (thr*100).toFixed(0)+"% / "+(d.confirm_frames??3);
@@ -229,11 +241,15 @@ class StreamHandler(BaseHTTPRequestHandler):
         with _lock:
             return _state["jpeg"]
 
+    def _raw(self):
+        with _lock:
+            return _state["raw"]
+
     def do_GET(self):
         if self.path == "/health":
             with _lock:
                 body = json.dumps({"ok": True, **{k: v for k, v in _state.items()
-                                                 if k != "jpeg"},
+                                                 if k not in ("jpeg", "raw")},
                                    "jpeg": bool(_state["jpeg"])}).encode()
             self._send(200, "application/json", body)
         elif self.path in ("/", "/index.html"):
@@ -244,6 +260,20 @@ class StreamHandler(BaseHTTPRequestHandler):
                 self._send(200, "image/jpeg", data)
             else:
                 self._send(503, "text/plain", b"no frame yet")
+        elif self.path.startswith("/capture"):
+            # Dataset collection: /capture?label=organik|anorganik|kosong.
+            # ponytail: appended to one folder, review/cleanup is manual.
+            label = self.path.split("label=")[1].split("&")[0] if "label=" in self.path else ""
+            data = self._raw()
+            if label not in ("organik", "anorganik", "kosong") or not data:
+                self._send(400, "text/plain", b"label must be organik|anorganik|kosong")
+            else:
+                folder = os.path.join(os.path.expanduser("~"), "dataset_baru", label)
+                os.makedirs(folder, exist_ok=True)
+                name = time.strftime("%Y%m%d-%H%M%S-") + str(int(time.time() * 1000) % 1000) + ".jpg"
+                with open(os.path.join(folder, name), "wb") as f:
+                    f.write(data)
+                self._send(200, "text/plain", name.encode())
         elif self.path == "/stream":
             self.send_response(200)
             self.send_header("Content-Type",
@@ -292,6 +322,37 @@ class StreamHandler(BaseHTTPRequestHandler):
 _GATE = [None]
 
 
+class UsbCamera:
+    """USB (UVC) webcam with the same capture_array() as Picamera2; returns RGB."""
+
+    def __init__(self):
+        self.cap = None
+        self._open()
+
+    def _open(self):
+        path = os.environ.get("VISIOBIN_USB_DEVICE") or next(
+            iter(sorted(glob.glob("/dev/v4l/by-id/usb-*-video-index0"))), None)
+        if not path:
+            raise RuntimeError("USB webcam not found")
+        cap = cv2.VideoCapture(os.path.realpath(path), cv2.CAP_V4L2)
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self.cap = cap
+
+    def capture_array(self):
+        if self.cap is None:
+            self._open()
+        self.cap.grab()  # drop the buffered frame so inference sees the current scene
+        ok, frame = self.cap.read()
+        if not ok:
+            self.cap.release()
+            self.cap = None  # reopen on the next call (replug)
+            raise RuntimeError("USB webcam read failed")
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+
 class EdgeNode:
     def __init__(self):
         self.session = ort.InferenceSession(ONNX, providers=["CPUExecutionProvider"])
@@ -310,12 +371,15 @@ class EdgeNode:
         self._next_post_retry = 0.0
         self._try_serial()
 
-        self.cam = Picamera2()
-        self.cam.configure(self.cam.create_preview_configuration(
-            main={"size": (640, 480), "format": "RGB888"},
-            sensor={"output_size": (1640, 1232), "bit_depth": 10},
-        ))
-        self.cam.start()
+        if os.environ.get("VISIOBIN_CAMERA", "picam") == "usb":
+            self.cam = UsbCamera()
+        else:
+            self.cam = Picamera2()
+            self.cam.configure(self.cam.create_preview_configuration(
+                main={"size": (640, 480), "format": "RGB888"},
+                sensor={"output_size": (1640, 1232), "bit_depth": 10},
+            ))
+            self.cam.start()
         time.sleep(2)
 
         threading.Thread(target=ThreadingHTTPServer(
@@ -352,7 +416,11 @@ class EdgeNode:
                 _state["serial"] = False
 
     def infer(self, frame):
-        img = cv2.resize(frame, (224, 224)).astype(np.float32) / 255.0
+        # Same framing as Ultralytics classify training: centre square, no squashing.
+        h, w = frame.shape[:2]
+        m = min(h, w)
+        square = frame[(h - m) // 2:(h + m) // 2, (w - m) // 2:(w + m) // 2]
+        img = cv2.resize(square, (224, 224), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
         img = np.expand_dims(np.transpose(img, (2, 0, 1)), 0)
         t0 = time.time()
         logits = self.session.run(None, {self.input_name: img})[0][0]
@@ -488,14 +556,17 @@ class EdgeNode:
                                   last_direction=payload.get("predicted_class"))
 
     def publish(self, frame, label, conf):
-        disp = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-        color = (0, 200, 0) if conf >= THRESHOLD else (0, 140, 255)
-        cv2.putText(disp, f"{label} {conf*100:.0f}%", (12, 32),
+        bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        ok_raw, raw = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        color = (80, 185, 63) if label == "Organik" else (255, 166, 88) if label == "Anorganik" else (140, 140, 140)  # BGR
+        cv2.putText(bgr, f"{label} {conf*100:.0f}%", (12, 32),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
-        ok, jpg = cv2.imencode(".jpg", disp, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        ok, jpg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 70])
         if ok:
             with _lock:
-                _state.update(jpeg=jpg.tobytes(), label=label, conf=round(conf, 3))
+                _state.update(jpeg=jpg.tobytes(),
+                              raw=raw.tobytes() if ok_raw else None,
+                              label=label, conf=round(conf, 3))
 
     def run(self):
         gate = TriggerGate(THRESHOLD, CONFIRM, COOLDOWN, REARM_BELOW, latch_timeout=LATCH_TIMEOUT)
@@ -503,7 +574,18 @@ class EdgeNode:
         while True:
             try:
                 frame = self.cam.capture_array()
-                label, conf, ms = self.infer(frame)
+                # Judge emptiness on the same centre square the model sees, so edges
+                # of the rig outside it do not count as an object.
+                # Ignore the bottom of the view (rig edge, floor) if configured.
+                roi = frame[:int(frame.shape[0] * float(os.environ.get("VISIOBIN_ROI_HEIGHT", "1.0")))]
+                h, w = roi.shape[:2]
+                m = min(h, w)
+                seen = roi[(h - m) // 2:(h + m) // 2, (w - m) // 2:(w + m) // 2]
+                if float(cv2.cvtColor(seen, cv2.COLOR_RGB2GRAY).std()) < EMPTY_STD:
+                    # Empty/covered/dark scene: no object to classify.
+                    label, conf, ms = "Kosong", 0.0, 0
+                else:
+                    label, conf, ms = self.infer(roi)
             except Exception as exc:
                 # A single camera/inference glitch must not kill the node
                 # (systemd would restart-loop the camera + serial link).
